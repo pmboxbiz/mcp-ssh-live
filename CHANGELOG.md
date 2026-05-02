@@ -108,7 +108,7 @@ First publicly usable release. All 14 MCP tools are wired up and acceptance-test
 
 ### Contributors
 
-- Initial design, implementation, and testing: built as infrastructure for the TronVanity ECDSA-signature-analysis project.
+- Initial design, implementation, and testing.
 
 ---
 

@@ -435,6 +435,3 @@ Reviewed before building this; all of them are request/response only, which is w
 
 ---
 
-## Credits
-
-Built as infrastructure for [`TronVanity`](https://github.com/pmboxbiz/TronVanity) — a TRON ECDSA signature analysis project that needed a proper way for LLM agents to orchestrate multi-hour LevelDB parses on remote servers.
