@@ -1,0 +1,95 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mcp-ssh-live"
+version = "0.1.0"
+description = "Interactive, streaming SSH tool for LLM agents via MCP (Model Context Protocol)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "pmboxbiz" },
+]
+keywords = ["mcp", "ssh", "llm", "agent", "streaming", "paramiko", "fastmcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Networking",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = [
+    "fastmcp>=2.0",
+    "paramiko>=3.4",
+    "typer>=0.12",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
+    "black>=24.0",
+]
+toml-py310 = [
+    # tomllib is stdlib in 3.11+; tomli is the backport for 3.10
+    "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.scripts]
+mcp-ssh-live = "mcp_ssh_live.__main__:main"
+
+[project.urls]
+Homepage = "https://github.com/pmboxbiz/mcp-ssh-live"
+Repository = "https://github.com/pmboxbiz/mcp-ssh-live"
+Issues = "https://github.com/pmboxbiz/mcp-ssh-live/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mcp_ssh_live"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/mcp_ssh_live",
+    "README.md",
+    "SPEC.md",
+    "LICENSE",
+    "pyproject.toml",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+# E501 — line-too-long (line-length already enforced separately, and
+#        we have wide docstrings / URLs that genuinely want to be long).
+# B008 — "do not perform function call in argument defaults". This is the
+#        EXACT pattern typer's API requires for ``typer.Option(...)`` in
+#        CLI parameter defaults; there is no alternative short of writing
+#        our own CLI wrapper. See typer's own docs.
+ignore = ["E501", "B008"]
+
+[tool.ruff.lint.per-file-ignores]
+# Manual smoke scripts live under tests/manual_*.py. They're ASCII-only
+# operator scripts (not pytest tests) with long human-readable strings
+# and local-scoped F841s that help debugging — relax a few rules there
+# rather than fighting ruff at every breadcrumb.
+"tests/manual_*.py" = ["F841", "B905"]
+
+[tool.black]
+line-length = 100
+target-version = ["py310", "py311", "py312"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"

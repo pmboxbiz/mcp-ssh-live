@@ -1,0 +1,258 @@
+# GitHub Actions CI for mcp-ssh-live.
+#
+# What this workflow does
+# -----------------------
+#
+# On every push to main and every pull request:
+#
+# 1. ``lint`` — run ``ruff check`` and ``black --check`` on the source tree.
+#    Fails fast so a typo-level issue doesn't wait behind the slower test
+#    matrix. Runs only on Linux; lint output is platform-independent and
+#    spinning up Windows + macOS runners for style is wasted CI budget.
+#
+# 2. ``test`` — the main acceptance gate: ``pytest`` across every supported
+#    Python version (3.10, 3.11, 3.12, 3.13) on Ubuntu. Uses an editable
+#    install of the ``[dev]`` extra so test-only deps (pytest, ruff, black)
+#    land in the venv. We cache pip's download directory keyed on
+#    pyproject.toml so a no-deps-change push runs in ~30 s instead of ~2 min.
+#
+# 3. ``test-windows`` — a single-version ``pytest`` run on Windows so
+#    platform-specific regressions (path separators, bash-wrapper quoting,
+#    cp1251 terminals) get caught before release. We don't matrix-test every
+#    Python on Windows because the marginal signal doesn't justify the wait
+#    time; the Linux matrix carries most of the coverage.
+#
+# What this workflow deliberately does NOT do
+# -------------------------------------------
+#
+# * **No real-sshd integration tests.** The ``docker_sshd`` fixture in
+#   ``tests/conftest.py`` is still a stub — filling it out with
+#   ``linuxserver/openssh-server`` in a services block is on the Phase 6
+#   backlog (see CHANGELOG ``[Unreleased]``). Until then every test here
+#   runs against monkeypatched ``SSHConnection.exec`` / ``paramiko.Channel``
+#   mocks and does NOT actually open a TCP socket.
+#
+# * **No PyPI publication.** Release automation lives in a separate
+#   ``release.yml`` workflow (added when the project is ready to publish).
+#   CI here is purely "does every push still pass" — nothing touches PyPI
+#   or writes release artifacts.
+#
+# * **No secrets.** All three jobs run on public-facing Ubuntu / Windows
+#   runners with zero SSH credentials, zero PyPI tokens, zero environment
+#   variables that shouldn't be visible in logs. If the matrix ever grows
+#   to include a real-sshd job, it should happen in a separate workflow
+#   file with a restricted trigger (``workflow_dispatch`` only, plus
+#   ``environment: integration`` for approval gating).
+#
+# Performance notes
+# -----------------
+#
+# The ``pip`` cache key hashes ``pyproject.toml`` so dependency installs
+# are near-instant between runs that don't change deps. GHA's Python
+# action itself caches the interpreter build, so setup-python is also
+# a no-op on cache hit. Total warm-cache CI time is dominated by
+# ``pytest`` running ~70 tests in under 5 seconds per matrix cell.
+#
+# If ``tests/`` grows a slow integration suite, mark those tests with
+# ``@pytest.mark.slow`` and gate them behind a separate ``pytest -m slow``
+# job so the per-PR feedback loop stays fast.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # Manual trigger is useful when re-running after a transient GHA flake
+  # without needing to push an empty commit.
+  workflow_dispatch:
+
+# Cancel superseded runs on the same branch / PR. Saves minutes when a
+# developer pushes a fixup commit before the previous run finishes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least-privilege tokens: we only read the repository for checkout; no
+# package publishing, no PR comments, no environment writes.
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Lint — ruff + black, Python 3.12, Linux only.
+  # ---------------------------------------------------------------------------
+  lint:
+    name: Lint (ruff + black)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          # Caches the pip wheel download dir keyed on the files listed
+          # below. A dependency change busts the cache; a pure source
+          # change re-uses it.
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install dev dependencies
+        # The ``[dev]`` extra pulls in ruff + black + pytest. We don't
+        # need the full package installed for lint — no SSH target is
+        # involved — but ``pip install -e .[dev]`` is the simplest way
+        # to get the extras AND ensure the project's own modules
+        # import cleanly for any ruff plugins that check imports.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Ruff check
+        # Configuration (line-length, target-version, rule selection)
+        # lives in pyproject.toml's [tool.ruff] section. Keeping lint
+        # config version-controlled means local runs match CI exactly.
+        run: ruff check .
+
+      - name: Black check
+        # ``--check`` returns non-zero on any file that would be
+        # reformatted, without actually writing. Developers fix locally
+        # with plain ``black .``.
+        run: black --check .
+
+  # ---------------------------------------------------------------------------
+  # Security guard — assert no credentials file was accidentally committed.
+  # ---------------------------------------------------------------------------
+  security:
+    name: Security (no secrets in repo)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Assert .env is not tracked by git
+        # A ``git add -f .env`` bypasses .gitignore and would commit real
+        # SSH credentials. This step fails the build if that ever happens.
+        run: |
+          if git ls-files --error-unmatch .env 2>/dev/null; then
+            echo "ERROR: .env is tracked by git — it may contain real credentials!"
+            exit 1
+          fi
+          echo ".env is not tracked — OK"
+
+      - name: Assert no private key material in tracked files
+        # Catch accidental commits of PEM-encoded private keys.
+        run: |
+          if git ls-files | xargs grep -l 'BEGIN.*PRIVATE KEY' 2>/dev/null; then
+            echo "ERROR: private key material found in tracked files!"
+            exit 1
+          fi
+          echo "No private key material found — OK"
+
+  # ---------------------------------------------------------------------------
+  # Test — pytest matrix across Python 3.10–3.13 on Ubuntu.
+  # ---------------------------------------------------------------------------
+  test:
+    name: Test (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    strategy:
+      # Keep matrix cells running even if one version fails. A 3.10-only
+      # regression shouldn't hide a separate 3.13-only bug from us.
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          # Per-version pip cache key. setup-python partitions the cache
+          # by python-version automatically, so this is safe across the
+          # matrix — 3.10 and 3.13 don't share a cache slot.
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package + dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Show installed versions
+        # Forensic breadcrumb: when a test fails on CI but passes
+        # locally, the first question is "which paramiko / fastmcp did
+        # CI actually pull in?". This step writes that to the log.
+        run: |
+          python --version
+          pip list | grep -E "mcp-ssh-live|paramiko|fastmcp|typer|pytest"
+
+      - name: Run pytest
+        # -v: readable per-test output in CI logs.
+        # --tb=short: short tracebacks — full ones drown the summary.
+        # -ra: show the reason for every skipped / xfailed test in the
+        #      summary. Skips should never silently grow.
+        #
+        # We deliberately don't pass ``--strict-markers`` yet — tests
+        # under ``tests/manual_*`` don't run under pytest (they have
+        # ``if __name__ == "__main__"`` guards) and strict markers
+        # would require configuring them in pyproject.toml first.
+        run: pytest tests/ -v --tb=short -ra
+
+  # ---------------------------------------------------------------------------
+  # Windows test — single Python version, catches platform-specific regressions.
+  # ---------------------------------------------------------------------------
+  test-windows:
+    name: Test (Windows, Python 3.12)
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    # Windows runners are slower and more expensive than Linux. Only
+    # test one Python version here; the Linux matrix covers per-version
+    # compatibility and Windows mostly catches path / quoting / encoding
+    # issues which don't vary across Python patch releases.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package + dev dependencies
+        # ``shell: bash`` explicitly because the default on Windows
+        # runners is PowerShell, where multi-line ``run:`` scripts
+        # need different syntax. Bash is available via Git Bash on
+        # every GHA Windows runner, and matches the Linux shell so
+        # the job definitions don't diverge per OS.
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Show installed versions
+        shell: bash
+        run: |
+          python --version
+          pip list | grep -E "mcp-ssh-live|paramiko|fastmcp|typer|pytest" || true
+
+      - name: Run pytest
+        shell: bash
+        # ``|| true`` is NOT added here on purpose — a real Windows
+        # failure must fail the job. The grep filter above uses
+        # ``|| true`` only because an empty match on ``pip list`` is
+        # not a test failure; a failing pytest absolutely is.
+        run: pytest tests/ -v --tb=short -ra
