@@ -148,8 +148,10 @@ jobs:
 
       - name: Assert no private key material in tracked files
         # Catch accidental commits of PEM-encoded private keys.
+        # Pattern uses the literal PEM dash-header (-----BEGIN) which
+        # never appears in shell commands, so this step can't match itself.
         run: |
-          if git ls-files | xargs grep -l 'BEGIN.*PRIVATE KEY' 2>/dev/null; then
+          if git ls-files | xargs grep -l -- '-----BEGIN.*PRIVATE' 2>/dev/null; then
             echo "ERROR: private key material found in tracked files!"
             exit 1
           fi
